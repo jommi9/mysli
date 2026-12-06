@@ -52,15 +52,23 @@ public enum NotionPayload {
     public static let maxBlocksPerRequest = 100
 
     /// Properties for the new database row: the title, plus the start date if
-    /// the database has a date property.
+    /// the database has a date property and the meeting's tags if it has a
+    /// multi-select property for them.
     public static func properties(
         document: TranscriptDocument,
         titleProperty: String,
-        dateProperty: String?
+        dateProperty: String?,
+        tagsProperty: String? = nil
     ) -> JSONValue {
         var props: [String: JSONValue] = [
             titleProperty: .object(["title": .array(richText(document.session.title))]),
         ]
+        if let tagsProperty, let tags = document.session.tags, !tags.isEmpty {
+            // Notion option names can't contain commas.
+            props[tagsProperty] = .object(["multi_select": .array(tags.map {
+                .object(["name": .string(String($0.replacingOccurrences(of: ",", with: " ").prefix(100)))])
+            })])
+        }
         if let dateProperty, let start = document.session.started_at {
             var date: [String: JSONValue] = ["start": .string(start)]
             if let end = document.session.ended_at { date["end"] = .string(end) }
@@ -77,11 +85,11 @@ public enum NotionPayload {
         if !summary.isEmpty {
             blocks.append(paragraph(richText(summary, italic: true, color: "gray")))
         }
-        if let calendar = document.session.calendar {
-            let people = calendar.attendees.compactMap(\.displayName)
-            if !people.isEmpty {
-                blocks.append(paragraph(richText("With " + people.joined(separator: ", "), color: "gray")))
-            }
+        // The people you named, else the invite's guest list.
+        let people = document.session.participants
+            ?? document.session.calendar?.attendees.compactMap(\.displayName) ?? []
+        if !people.isEmpty {
+            blocks.append(paragraph(richText("With " + people.joined(separator: ", "), color: "gray")))
         }
         blocks.append(.object(["object": .string("block"), "type": .string("divider"), "divider": .object([:])]))
         for turn in document.turns() {
@@ -91,6 +99,15 @@ public enum NotionPayload {
             blocks.append(paragraph(rich))
         }
         return blocks
+    }
+
+    /// The multi-select property that holds tags: one named "Tags" or
+    /// "Labels" (any case). Other multi-selects may mean something else
+    /// entirely, like a status, so they're left alone.
+    public static func tagsProperty(multiSelectNames: [String]) -> String? {
+        multiSelectNames.sorted().first {
+            ["tags", "labels", "tag", "label"].contains($0.lowercased().trimmingCharacters(in: .whitespaces))
+        }
     }
 
     /// Split into request-sized batches.

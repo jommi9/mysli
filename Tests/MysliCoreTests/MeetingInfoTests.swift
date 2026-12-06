@@ -88,7 +88,9 @@ final class MeetingInfoTests: XCTestCase {
 
     func testNoCalendarKeepsDefaults() {
         let doc = TranscriptDocument.build(
-            session: .init(id: "s", title: "t", started_at: nil, ended_at: nil, duration_seconds: nil, timezone: "UTC"),
+            // What the coordinator titles a meeting without a calendar event.
+            session: .init(id: "s", title: "Meeting 2026-09-26 10:30", started_at: "2026-09-26T10:30:00+02:00",
+                           ended_at: nil, duration_seconds: nil, timezone: "UTC"),
             engine: .init(name: "p", model: "m", vocabulary: false, echo_filter: true, echo_words_removed: 0),
             createdAt: "x",
             words: ["them": [TimedWord(text: "Hi.", start: 0, end: 0.3)]]

@@ -36,6 +36,36 @@ final class LiveTranscript {
         didSet { onChange?() }
     }
 
+    /// The calendar event's title, once the lookup finds one.
+    var meetingTitle: String?
+    /// When the recording stopped; nil while it runs.
+    private(set) var endedAt: Date?
+
+    func markEnded(at date: Date = Date()) {
+        endedAt = date
+    }
+
+    /// Everything said so far, including what each person is in the middle
+    /// of saying, with a header for pasting into an LLM.
+    func clipboardText(now: Date = Date()) -> String {
+        let now = endedAt ?? now
+        var draft = lines.map {
+            LiveDraft.Line(clock: timestamp($0.startedAt), speaker: label($0.speaker), text: $0.text)
+        }
+        let partials: [(Speaker, String?)] = [(.them, partials[.them]), (.me, visibleMicPartial)]
+        for case let (speaker, text?) in partials where !text.isEmpty {
+            draft.append(LiveDraft.Line(clock: timestamp(now), speaker: label(speaker), text: text, inProgress: true))
+        }
+        return LiveDraft.clipboard(
+            title: meetingTitle,
+            startedAt: recordingStartedAt,
+            elapsed: timestamp(now),
+            ongoing: endedAt == nil,
+            themLabel: label(.them),
+            lines: draft
+        )
+    }
+
     func label(_ speaker: Speaker) -> String {
         speaker == .me ? "Me" : (themName ?? "Them")
     }
@@ -115,7 +145,7 @@ final class LiveTranscript {
     private func save() {
         var out = ["# live transcript (draft)", ""]
         for line in lines {
-            out.append("**[\(timestamp(line.startedAt))] \(label(line.speaker)):** \(line.text)")
+            out.append(LiveDraft.line(.init(clock: timestamp(line.startedAt), speaker: label(line.speaker), text: line.text)))
             out.append("")
         }
         try? Data(out.joined(separator: "\n").utf8).write(to: fileURL, options: .atomic)

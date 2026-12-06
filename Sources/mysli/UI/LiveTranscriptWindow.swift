@@ -8,7 +8,14 @@ final class LiveTranscriptWindow {
     private var panel: NSPanel?
     private var scrollView: NSScrollView?
     private var textView: NSTextView?
+    private var copyButton: NSButton?
     private var transcript: LiveTranscript?
+    private var copiedReset: Task<Void, Never>?
+
+    private static let copyTitle = "Copy transcript so far"
+
+    /// The panel, created if needed (UI snapshots).
+    var window: NSPanel { panel ?? makePanel() }
 
     /// Point the window at a new recording's transcript.
     func attach(_ transcript: LiveTranscript) {
@@ -45,8 +52,6 @@ final class LiveTranscriptWindow {
         }
 
         let scrollView = NSTextView.scrollableTextView()
-        scrollView.autoresizingMask = [.width, .height]
-        scrollView.frame = panel.contentView?.bounds ?? .zero
         if let textView = scrollView.documentView as? NSTextView {
             textView.isEditable = false
             textView.isSelectable = true
@@ -55,14 +60,58 @@ final class LiveTranscriptWindow {
             textView.textContainerInset = NSSize(width: 8, height: 10)
             self.textView = textView
         }
-        panel.contentView?.addSubview(scrollView)
+
+        // A bar under the text: copy everything said so far, to paste into
+        // an LLM and ask about the call while it's still going.
+        let separator = NSBox()
+        separator.boxType = .separator
+        let copyButton = NSButton(title: Self.copyTitle, target: self, action: #selector(copyClicked))
+        copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        copyButton.imagePosition = .imageLeading
+        copyButton.controlSize = .small
+        copyButton.bezelStyle = .push
+        copyButton.toolTip = "Copies the live transcript as Markdown, ready to paste into an LLM"
+
+        let content = NSView()
+        for view in [scrollView, separator, copyButton] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: content.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            separator.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
+            separator.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            copyButton.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: 7),
+            copyButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
+            copyButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+        ])
+        panel.contentView = content
 
         self.panel = panel
         self.scrollView = scrollView
+        self.copyButton = copyButton
         return panel
     }
 
+    @objc private func copyClicked() {
+        guard let transcript else { return }
+        Clipboard.copy(transcript.clipboardText())
+        copyButton?.title = "Copied"
+        copyButton?.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+        copiedReset?.cancel()
+        copiedReset = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            self?.copyButton?.title = Self.copyTitle
+            self?.copyButton?.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        }
+    }
+
     private func render() {
+        copyButton?.isEnabled = transcript != nil
         guard let textView, let scrollView, let storage = textView.textStorage else { return }
 
         let wasAtBottom = scrollView.documentVisibleRect.maxY >= textView.bounds.maxY - 40

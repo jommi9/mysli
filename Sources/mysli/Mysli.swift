@@ -1,6 +1,7 @@
 import AppKit
 import ArgumentParser
 import Foundation
+import MysliCore
 import os
 
 @main
@@ -87,7 +88,8 @@ struct Export: ParsableCommand {
         discussion: """
         New transcripts export automatically. Use this to backfill older
         sessions after adding a destination. Destinations a session was
-        already exported to are skipped.
+        already exported to, or that were switched off for that meeting in
+        the window, are skipped.
         """
     )
 
@@ -126,27 +128,60 @@ final class AppController {
     private let menuBar = MenuBarController()
     private let transcription = TranscriptionCoordinator()
     private let liveWindow = LiveTranscriptWindow()
+    private let participantsPrompt = ParticipantsPrompt()
     private let state: AppState
     private let mainWindow: MainWindowController
     private var session: RecordingSession?
     private var live: LiveSession?
     private var liveTranscript: LiveTranscript?
     private var ticker: Timer?
+    /// Tracks already warned about this recording.
+    private var stallWarned: Set<String> = []
 
     init(root: URL) {
         self.root = root
         state = AppState(recordingsRoot: root)
         mainWindow = MainWindowController(state: state)
         MainWindowController.installMainMenu { [weak self] in self?.shutdown() }
-        state.onToggleRecording = { [weak self] in self?.toggle() }
+        state.onStartRecording = { [weak self] language in self?.startSession(in: language) }
+        state.onStopRecording = { [weak self] in self?.stopSession() }
         state.onShowLive = { [weak self] in self?.liveWindow.show() }
+        state.liveText = { [weak self] in self?.liveClipboardText() }
+        state.onNotionReady = { [transcription, root] in
+            Task { await transcription.resumePending(root: root) }
+        }
+        state.onExport = { [transcription] dir in
+            Task { await transcription.export(dir) }
+        }
+        state.onRedo = { [weak self, transcription] dir, language in
+            Task { @MainActor in
+                await transcription.redo(dir, language: language)
+                self?.state.refresh()
+            }
+        }
+        state.onRelabel = { [weak self, transcription] dir, done in
+            self?.updateLiveLabels(dir)
+            Task { @MainActor in
+                await transcription.relabel(dir)
+                done()
+            }
+        }
+        menuBar.onCopyLive = { [weak self] in self?.copyLiveTranscript() }
         menuBar.onOpenWindow = { [weak self] in self?.mainWindow.show() }
-        menuBar.onToggle = { [weak self] in self?.toggle() }
+        menuBar.onStart = { [weak self] language in self?.startSession(in: language) }
+        menuBar.onStop = { [weak self] in self?.stopSession() }
         menuBar.onOpenFolder = { [weak self] in self?.openFolder() }
         menuBar.onShowLive = { [weak self] in self?.liveWindow.show() }
+        menuBar.onAskWho = { [weak self] in
+            guard let dir = self?.session?.dir else { return }
+            self?.askWhoIsOnTheCall(dir)
+        }
         menuBar.onQuit = { [weak self] in self?.shutdown() }
         menuBar.update(recording: false, elapsed: nil)
 
+        // Before the queue scans, so a recording cut off by a crash or
+        // forced quit transcribes with the rest.
+        RecordingSession.recoverUnfinished(in: root)
         Task { [transcription, root] in
             await transcription.setStatusHandler { status in
                 Task { @MainActor [weak self] in
@@ -167,19 +202,22 @@ final class AppController {
         NSApp.terminate(nil)
     }
 
-    private func toggle() {
-        if session == nil {
-            startSession()
-        } else {
-            stopSession()
-        }
-    }
-
-    private func startSession() {
+    /// Start recording a meeting held in `language`. The choice is saved
+    /// with the session first, so the transcript is made with the model for
+    /// that language. The live transcript's model only knows English, so a
+    /// meeting in another language has none.
+    private func startSession(in language: TranscriptLanguage) {
+        guard session == nil else { return }
         do {
             let newSession = try RecordingSession(root: root)
+            do {
+                try language.write(to: newSession.dir)
+            } catch {
+                SessionLog.append(newSession.dir, "couldn't save the language (\(language.rawValue)): \(error)")
+            }
+            SessionLog.append(newSession.dir, "language: \(language.title)")
             liveTranscript = nil
-            let newLive = Config.liveEnabled() ? startLive(for: newSession) : nil
+            let newLive = Config.liveEnabled() && language.hasLiveTranscript ? startLive(for: newSession) : nil
             do {
                 try newSession.start()
             } catch {
@@ -188,7 +226,12 @@ final class AppController {
             }
             session = newSession
             live = newLive
+            stallWarned = []
+            state.liveAvailable = newLive != nil
+            menuBar.setCanCopyLive(newLive != nil)
+            participantsPrompt.close()
             state.isRecording = true
+            state.recordingLanguage = language
             state.elapsed = "0:00"
             state.recordingSession = newSession.dir.lastPathComponent
             state.refresh()
@@ -226,22 +269,52 @@ final class AppController {
 
     /// Match the recording to its calendar event in the background: the
     /// meeting title and, in a 1:1, the other person's name for "Them".
-    /// Transcription repeats the lookup if this one hasn't finished.
+    /// Transcription repeats the lookup if this one hasn't finished. When
+    /// the calendar names nobody, ask who's on the call.
     private func lookUpCalendar(for session: RecordingSession) {
         let dir = session.dir
         let started = session.startedAt
-        let transcript = liveTranscript
         Task { @MainActor [weak self] in
-            guard let info = await CalendarLookup.meeting(around: started) else { return }
-            SessionCalendar.write(info, to: dir)
-            transcript?.themName = info.otherPersonName
-            self?.state.refresh()
+            let info = await CalendarLookup.meeting(around: started, askForAccess: true)
+            if let info {
+                SessionCalendar.write(info, to: dir)
+                self?.updateLiveLabels(dir)
+                self?.state.refresh()
+            }
+            let guests = info?.attendees.filter { !$0.is_self } ?? []
+            if guests.isEmpty, Config.askWhoIsOnTheCall(), self?.session?.dir == dir,
+               MeetingLabels.read(from: dir).participants.isEmpty {
+                self?.askWhoIsOnTheCall(dir)
+            }
         }
+    }
+
+    /// "Who's on this call?" for the recording in `dir`. Answering after
+    /// the call ends still names the meeting.
+    private func askWhoIsOnTheCall(_ dir: URL) {
+        participantsPrompt.ask(
+            current: MeetingLabels.read(from: dir).participants,
+            suggestions: state.allPeople
+        ) { [weak self] names in
+            self?.state.setParticipants(names, forSessionAt: dir)
+        }
+    }
+
+    /// The live panel's title and name for "Them", from the calendar and
+    /// what you've named the meeting and its people.
+    private func updateLiveLabels(_ dir: URL) {
+        guard dir == session?.dir, let transcript = liveTranscript else { return }
+        let labels = MeetingLabels.read(from: dir)
+        let calendar = SessionCalendar.read(from: dir)
+        transcript.meetingTitle = labels.resolvedTitle(calendarTitle: calendar?.title)
+        let them = TranscriptDocument.themLabel(calendar: calendar, participants: labels.participants)
+        transcript.themName = them == TranscriptDocument.speakerLabel("them") ? nil : them
     }
 
     private func stopSession() {
         guard let session else { return }
         session.stop()
+        liveTranscript?.markEnded()
         if let live {
             self.live = nil
             // The recorders have stopped, so the feeds are complete. The
@@ -253,6 +326,8 @@ final class AppController {
             "○ stopped · \(elapsed) · \(session.dir.path)\n".utf8
         ))
         self.session = nil
+        state.liveAvailable = false
+        menuBar.setCanCopyLive(false)
         state.isRecording = false
         state.recordingSession = nil
         state.refresh()
@@ -262,6 +337,16 @@ final class AppController {
 
         let dir = session.dir
         Task { [transcription] in await transcription.enqueue(dir) }
+    }
+
+    /// Copy the current recording's live transcript, to paste into an LLM
+    /// and ask about the call while it's going.
+    private func copyLiveTranscript() {
+        if let text = liveClipboardText() { Clipboard.copy(text) }
+    }
+
+    private func liveClipboardText() -> String? {
+        session == nil ? nil : liveTranscript?.clipboardText()
     }
 
     private func showTranscription(_ status: TranscriptionCoordinator.Status) {
@@ -278,6 +363,8 @@ final class AppController {
             menuBar.updateTranscription(
                 queued > 0 ? "transcribing \(name) · \(queued) queued" : "transcribing \(name)"
             )
+        case .exporting(let name):
+            menuBar.updateTranscription("exporting \(name)")
         case .failed(let name):
             menuBar.updateTranscription("transcription failed · \(name)")
         }
@@ -288,6 +375,19 @@ final class AppController {
         let elapsed = Self.format(Date().timeIntervalSince(session.startedAt))
         menuBar.update(recording: true, elapsed: elapsed)
         state.elapsed = elapsed
+
+        // A track that stopped getting audio is restarted inside
+        // checkHealth; only one that stays silent is worth interrupting for.
+        for track in session.checkHealth() where !stallWarned.contains(track) {
+            stallWarned.insert(track)
+            SessionLog.append(session.dir, "\(track): still no audio after restarting — warned")
+            notifyUser(
+                title: "mysli isn't getting the \(track)",
+                body: track == "mic"
+                    ? "Nothing from your microphone for 30 seconds. Check the input device in System Settings → Sound; recording continues."
+                    : "Nothing from the call for 30 seconds. Check the output device; recording continues."
+            )
+        }
     }
 
     private func openFolder() {

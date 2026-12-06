@@ -11,6 +11,10 @@ struct NotionClient: Sendable {
 
         var description: String {
             switch self {
+            case .http(401, _):
+                return "Notion doesn't accept the saved key. Paste the secret again in Settings → Notion."
+            case .http(404, _), .http(403, _):
+                return "Notion can't see the database. In Notion open it, click ••• → Connections and add your integration."
             case .http(let status, let message): return "Notion HTTP \(status): \(message)"
             case .unexpectedResponse(let what): return "unexpected Notion response: \(what)"
             case .noTitleProperty: return "the Notion database has no title property"
@@ -22,6 +26,13 @@ struct NotionClient: Sendable {
     private static let base = URL(string: "https://api.notion.com/v1/")!
     /// Stable API version that still addresses databases directly.
     private static let version = "2022-06-28"
+
+    /// Check the key can read the database. Returns its title.
+    func databaseTitle(_ databaseID: String) async throws -> String {
+        let database = try await request("GET", "databases/\(databaseID)")
+        guard case .array(let parts)? = database["title"] else { return "" }
+        return parts.compactMap { $0["plain_text"]?.stringValue }.joined()
+    }
 
     /// Create the page and fill it, returning its id and URL. If filling
     /// fails partway, the half-written page is archived so a retry doesn't
@@ -39,12 +50,16 @@ struct NotionClient: Sendable {
             .sorted()
             .first
         guard let titleProperty else { throw NotionError.noTitleProperty }
+        let tagsProperty = NotionPayload.tagsProperty(multiSelectNames: properties
+            .filter { $0.value["type"]?.stringValue == "multi_select" }
+            .map(\.key))
 
         let batches = NotionPayload.batches(NotionPayload.blocks(for: document))
         let page = try await request("POST", "pages", body: .object([
             "parent": .object(["database_id": .string(databaseID)]),
             "properties": NotionPayload.properties(
-                document: document, titleProperty: titleProperty, dateProperty: dateProperty
+                document: document, titleProperty: titleProperty, dateProperty: dateProperty,
+                tagsProperty: tagsProperty
             ),
             "children": .array(batches.first ?? []),
         ]))

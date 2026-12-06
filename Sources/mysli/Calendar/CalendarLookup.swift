@@ -13,14 +13,19 @@ enum CalendarLookup {
         EKEventStore.authorizationStatus(for: .event)
     }
 
-    /// The event around `date`, asking for Calendar access the first time.
-    /// Nil when access is denied, calendar lookup is off, or nothing fits.
-    static func meeting(around date: Date) async -> MeetingInfo? {
+    /// The event around `date`. Nil when access is denied, calendar lookup
+    /// is off, or nothing fits.
+    ///
+    /// `askForAccess` shows the Calendar permission prompt when it hasn't
+    /// been answered yet. Only pass it when someone is at the Mac (a
+    /// recording just started): the prompt waits for an answer, and a
+    /// transcription waiting on it would sit there until somebody clicks.
+    static func meeting(around date: Date, askForAccess: Bool) async -> MeetingInfo? {
         guard Config.calendarEnabled() else { return nil }
         switch authorization {
         case .fullAccess:
             break
-        case .notDetermined:
+        case .notDetermined where askForAccess:
             guard await requestAccess() else { return nil }
         default:
             return nil
@@ -42,6 +47,24 @@ enum CalendarLookup {
         }
         guard let index = MeetingMatcher.bestMatch(for: date, in: candidates) else { return nil }
         return info(from: events[index])
+    }
+
+    /// Why `meeting(around:)` found nothing, for the session's log: lookup
+    /// switched off, no Calendar access, or simply no event at that time.
+    nonisolated static func missReason(around date: Date) -> String {
+        guard Config.calendarEnabled() else { return "calendar lookup is off in settings" }
+        switch EKEventStore.authorizationStatus(for: .event) {
+        case .fullAccess:
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm"
+            return "no calendar event running at \(f.string(from: date)) or starting within 10 min"
+        case .notDetermined:
+            return "Calendar access not asked for yet; it's requested at the next recording"
+        case .denied, .restricted, .writeOnly:
+            return "no Calendar access: allow mysli in System Settings → Privacy & Security → Calendars"
+        @unknown default:
+            return "Calendar access unknown"
+        }
     }
 
     /// The completion-handler form: EKEventStore isn't Sendable, so its
