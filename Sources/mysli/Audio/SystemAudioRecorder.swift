@@ -265,16 +265,10 @@ final class SystemAudioRecorder: @unchecked Sendable {
     /// aggregate device silent or dead: rebuild. Several changes often land
     /// together, so the restart waits for them to settle. Runs on `queue`.
     private func watchDeviceAndFormat() {
+        // Only a method call in here: the Core Audio block isn't @Sendable,
+        // so Swift 6.1 won't let it hand `self` to a main-queue closure.
         let schedule: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self, !self.restartPending else { return }
-                self.restartPending = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self else { return }
-                    self.restartPending = false
-                    self.restart(reason: "audio output or tap format changed")
-                }
-            }
+            self?.scheduleRestart()
         }
         var device = Self.defaultOutputAddress
         if AudioObjectAddPropertyListenerBlock(
@@ -285,6 +279,20 @@ final class SystemAudioRecorder: @unchecked Sendable {
         var format = Self.tapFormatAddress
         if AudioObjectAddPropertyListenerBlock(tapID, &format, queue, schedule) == noErr {
             formatListener = schedule
+        }
+    }
+
+    /// Restart once the device or format changes settle. The flag lives on
+    /// the main queue, so a burst of changes restarts only once.
+    private func scheduleRestart() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.restartPending else { return }
+            self.restartPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.restartPending = false
+                self.restart(reason: "audio output or tap format changed")
+            }
         }
     }
 
