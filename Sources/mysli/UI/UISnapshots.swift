@@ -40,6 +40,7 @@ enum UISnapshots {
 
             let recording = sampleState()
             recording.isRecording = true
+            recording.liveAvailable = true
             recording.elapsed = "12:48"
             recording.selection = recording.meetings.first { $0.status == .recording }?.id
             try render(MainView(state: recording), size: NSSize(width: 960, height: 620), dark: dark,
@@ -50,9 +51,27 @@ enum UISnapshots {
             settings.notionDatabaseID = "1f2e3d4c5b6a79881f2e3d4c5b6a7988"
             try render(
                 SettingsView(model: settings, recordingsRoot: URL(fileURLWithPath: NSHomeDirectory() + "/Recordings")) {},
-                size: NSSize(width: 520, height: 720), dark: dark,
+                size: NSSize(width: 520, height: 850), dark: dark,
                 to: dir.appendingPathComponent("settings-\(suffix).png")
             )
+
+            let live = LiveTranscriptWindow()
+            live.attach(sampleLiveTranscript())
+            let panel = live.window
+            // The panel hides itself from screen capture; let this one through.
+            panel.sharingType = .readOnly
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            panel.setContentSize(NSSize(width: 440, height: 360))
+            panel.setFrameOrigin(NSPoint(x: 80, y: 80))
+            live.show()
+            try capture(panel, to: dir.appendingPathComponent("live-\(suffix).png"))
+
+            let prompt = ParticipantsPrompt()
+            prompt.ask(current: ["Anna Korhonen"],
+                       suggestions: ["Anna Korhonen", "Ben Lindqvist", "Cem Aydın", "Dana Ward"]) { _ in }
+            prompt.window.sharingType = .readOnly
+            prompt.window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            try capture(prompt.window, to: dir.appendingPathComponent("who-\(suffix).png"))
         }
     }
 
@@ -75,6 +94,10 @@ enum UISnapshots {
         window.setContentSize(size)
         window.level = .floating
         window.orderFrontRegardless()
+        try capture(window, to: url)
+    }
+
+    private static func capture(_ window: NSWindow, to url: URL) throws {
         RunLoop.main.run(until: Date().addingTimeInterval(2))
 
         let capture = Process()
@@ -97,6 +120,39 @@ enum UISnapshots {
 
     // MARK: - Sample data
 
+    private static func sampleLiveTranscript() -> LiveTranscript {
+        let started = Date().addingTimeInterval(-768)
+        let transcript = LiveTranscript(
+            sessionDir: URL(fileURLWithPath: "/tmp/mysli-sample/rec"),
+            recordingStartedAt: started,
+            dedupeEcho: false
+        )
+        let lines: [(LiveTranscript.Speaker, TimeInterval, String)] = [
+            (.them, 4, "Hey, thanks for making time. How is the Hyperliquid integration going?"),
+            (.me, 9, "Pretty well. The order routing is done and we started testing withdrawals yesterday."),
+            (.them, 17, "Nice. Any issues with the bridge?"),
+            (.me, 21, "One. Deposits over about fifty thousand take two confirmations longer than we expected."),
+        ]
+        for (speaker, at, text) in lines {
+            transcript.handle(speaker, .finished(text, startedAt: started.addingTimeInterval(at)))
+        }
+        transcript.handle(.them, .partial("That's fine for launch as long as the status is"))
+        transcript.themName = "Anna Korhonen"
+        return transcript
+    }
+
+    private static func destinations(_ statuses: [Exporter.Destination.Status], file: String = "") -> [Exporter.Destination] {
+        let drive = NSHomeDirectory() + "/Library/CloudStorage/GoogleDrive-you@gmail.com/My Drive/Meetings"
+        let places = [
+            ("Meetings", drive, "\(drive)/\(file).md"),
+            ("Notion", "Notion database", "https://www.notion.so/Hyperliquid-integration-sync-1f2e3d4c5b6a79881f2e3d4c5b6a7988"),
+        ]
+        return zip(places, statuses).map { place, status in
+            Exporter.Destination(id: place.0, name: place.0, detail: place.1, status: status,
+                                 location: status == .done ? place.2 : nil)
+        }
+    }
+
     private static func sampleState() -> AppState {
         let root = URL(fileURLWithPath: "/tmp/mysli-sample")
         let state = AppState(recordingsRoot: root)
@@ -108,15 +164,23 @@ enum UISnapshots {
         }
         let meetings = [
             Meeting(id: "rec", dir: root.appendingPathComponent("rec"), started: now.addingTimeInterval(-768),
-                    durationSeconds: nil, status: .recording),
+                    durationSeconds: nil, status: .recording,
+                    labels: MeetingLabels(participants: ["Ben Lindqvist"]),
+                    destinations: destinations([.pending, .off]), hasLiveDraft: true),
             Meeting(id: "a", dir: root.appendingPathComponent("a"), started: at(0, 10, 30),
-                    durationSeconds: 1_860, status: .ready, calendarTitle: "Hyperliquid integration sync"),
+                    durationSeconds: 1_860, status: .ready, calendarTitle: "Hyperliquid integration sync",
+                    labels: MeetingLabels(tags: ["Hyperliquid", "partners"]),
+                    destinations: destinations([.done, .done], file: "2026.11.11-1030 Hyperliquid integration sync")),
             Meeting(id: "b", dir: root.appendingPathComponent("b"), started: at(0, 9, 0),
-                    durationSeconds: 1_320, status: .exportFailed),
+                    durationSeconds: 1_320, status: .exportFailed,
+                    labels: MeetingLabels(title: "Pricing with Anna", tags: ["sales"])),
             Meeting(id: "c", dir: root.appendingPathComponent("c"), started: at(1, 16, 0),
                     durationSeconds: 2_700, status: .ready, calendarTitle: "Anna / Joakim 1:1"),
             Meeting(id: "d", dir: root.appendingPathComponent("d"), started: at(1, 11, 15),
                     durationSeconds: 900, status: .transcribing),
+            Meeting(id: "e", dir: root.appendingPathComponent("e"), started: at(1, 9, 30),
+                    durationSeconds: 1_500, status: .ready,
+                    labels: MeetingLabels(participants: ["Cem Aydın", "Dana Ward"], autoTitle: "Ethena and Morpho")),
         ]
         state.load(meetings: meetings, documents: ["a": sampleDocument(started: at(0, 10, 30))])
         state.selection = "a"

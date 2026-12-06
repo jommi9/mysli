@@ -8,11 +8,18 @@ final class MenuBarController {
     private let statusItem: NSStatusItem
     private let stateLabel: NSMenuItem
     private let transcriptionLabel: NSMenuItem
-    private let toggleItem: NSMenuItem
+    private let startEnglishItem: NSMenuItem
+    private let startOtherItem: NSMenuItem
+    private let stopItem: NSMenuItem
+    private let copyLiveItem: NSMenuItem
+    private let askWhoItem: NSMenuItem
 
-    var onToggle: (() -> Void)?
+    var onStart: ((TranscriptLanguage) -> Void)?
+    var onStop: (() -> Void)?
+    var onCopyLive: (() -> Void)?
     var onOpenFolder: (() -> Void)?
     var onShowLive: (() -> Void)?
+    var onAskWho: (() -> Void)?
     var onOpenWindow: (() -> Void)?
     var onQuit: (() -> Void)?
 
@@ -33,12 +40,34 @@ final class MenuBarController {
 
         menu.addItem(.separator())
 
-        toggleItem = NSMenuItem(
-            title: "Start recording",
-            action: #selector(toggleClicked),
+        // Starting asks for the meeting's language: one item per choice.
+        startEnglishItem = NSMenuItem(
+            title: "Record in English",
+            action: #selector(startEnglishClicked),
+            keyEquivalent: "e"
+        )
+        menu.addItem(startEnglishItem)
+        startOtherItem = NSMenuItem(
+            title: "Record in Finnish or another language",
+            action: #selector(startOtherClicked),
+            keyEquivalent: "f"
+        )
+        menu.addItem(startOtherItem)
+        stopItem = NSMenuItem(
+            title: "Stop recording",
+            action: #selector(stopClicked),
             keyEquivalent: "r"
         )
-        menu.addItem(toggleItem)
+        stopItem.isHidden = true
+        menu.addItem(stopItem)
+
+        askWhoItem = NSMenuItem(
+            title: "Who's on this call…",
+            action: #selector(askWhoClicked),
+            keyEquivalent: "p"
+        )
+        askWhoItem.isHidden = true
+        menu.addItem(askWhoItem)
 
         let openWindow = NSMenuItem(
             title: "Open mysli…",
@@ -53,6 +82,14 @@ final class MenuBarController {
             keyEquivalent: "l"
         )
         menu.addItem(showLive)
+
+        copyLiveItem = NSMenuItem(
+            title: "Copy transcript so far",
+            action: #selector(copyLiveClicked),
+            keyEquivalent: "c"
+        )
+        copyLiveItem.isEnabled = false
+        menu.addItem(copyLiveItem)
 
         let openFolder = NSMenuItem(
             title: "Open recordings folder",
@@ -70,7 +107,7 @@ final class MenuBarController {
         )
         menu.addItem(quit)
 
-        for item in [toggleItem, openWindow, showLive, openFolder, quit] {
+        for item in [startEnglishItem, startOtherItem, stopItem, askWhoItem, openWindow, showLive, copyLiveItem, openFolder, quit] {
             item.target = self
         }
 
@@ -90,8 +127,17 @@ final class MenuBarController {
     /// recording.
     func update(recording: Bool, elapsed: String?) {
         stateLabel.title = recording ? "● recording · \(elapsed ?? "0:00")" : "idle"
-        toggleItem.title = recording ? "Stop recording" : "Start recording"
+        startEnglishItem.isHidden = recording
+        startOtherItem.isHidden = recording
+        stopItem.isHidden = !recording
+        askWhoItem.isHidden = !recording
         statusItem.button?.contentTintColor = recording ? .systemRed : nil
+    }
+
+    /// Whether a live transcript is running that "Copy transcript so far"
+    /// can copy.
+    func setCanCopyLive(_ enabled: Bool) {
+        copyLiveItem.isEnabled = enabled
     }
 
     /// Show transcription progress/failure as a second status line in the
@@ -124,9 +170,13 @@ final class MenuBarController {
         return image
     }
 
-    @objc private func toggleClicked() { onToggle?() }
+    @objc private func startEnglishClicked() { onStart?(.english) }
+    @objc private func startOtherClicked() { onStart?(.other) }
+    @objc private func stopClicked() { onStop?() }
     @objc private func openWindowClicked() { onOpenWindow?() }
     @objc private func showLiveClicked() { onShowLive?() }
+    @objc private func askWhoClicked() { onAskWho?() }
+    @objc private func copyLiveClicked() { onCopyLive?() }
     @objc private func openFolderClicked() { onOpenFolder?() }
     @objc private func quitClicked() { onQuit?() }
 }

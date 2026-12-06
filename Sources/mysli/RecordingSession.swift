@@ -1,4 +1,6 @@
+import AVFoundation
 import Foundation
+import MysliCore
 
 /// One meeting recording: a timestamped folder holding two independent tracks
 /// (mic = you, system = them) plus a meta.json written on clean stop. Tracks
@@ -10,6 +12,15 @@ final class RecordingSession {
 
     private let mic = MicRecorder()
     private let system = SystemAudioRecorder()
+    /// Last watchdog restart per track, so a dead device isn't hammered.
+    private var lastRestart: [String: Date] = [:]
+
+    /// A track with no audio for this long gets its capture rebuilt...
+    static let stallSeconds: TimeInterval = 5
+    /// ...at most this often...
+    static let restartInterval: TimeInterval = 10
+    /// ...and after this long without audio the user is told.
+    static let warnSeconds: TimeInterval = 30
 
     private static let folderFormat: DateFormatter = {
         let f = DateFormatter()
@@ -30,6 +41,32 @@ final class RecordingSession {
         }
         try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
         dir = candidate
+        let dir = candidate
+        mic.onRestart = { SessionLog.append(dir, "mic: capture restarted (\($0))") }
+        system.onRestart = { SessionLog.append(dir, "call audio: capture restarted (\($0))") }
+    }
+
+    /// The watchdog, called every second while recording. Both recorders
+    /// deliver buffers continuously, silence included, so a track that has
+    /// had none for a few seconds has stopped: rebuild its capture. Returns
+    /// the tracks that have been without audio long enough to warn about
+    /// ("mic", "call audio").
+    func checkHealth(now: Date = Date()) -> [String] {
+        var stalled: [String] = []
+        let tracks: [(String, Date?, (String) -> Void)] = [
+            ("mic", mic.lastBufferAt, { [mic] in mic.restart(reason: $0) }),
+            ("call audio", system.lastBufferAt, { [system] in system.restart(reason: $0) }),
+        ]
+        for (name, last, restart) in tracks {
+            let silentFor = now.timeIntervalSince(last ?? startedAt)
+            guard silentFor >= Self.stallSeconds else { continue }
+            if now.timeIntervalSince(lastRestart[name] ?? .distantPast) >= Self.restartInterval {
+                lastRestart[name] = now
+                restart("no audio for \(Int(silentFor)) s")
+            }
+            if silentFor >= Self.warnSeconds { stalled.append(name) }
+        }
+        return stalled
     }
 
     /// Route both tracks' buffers into a live transcript. Call before `start`.
@@ -55,30 +92,56 @@ final class RecordingSession {
         mic.stop()
         system.stop()
 
-        let ended = Date()
-        let iso = ISO8601DateFormatter()
-
         // The tracks don't start on the same buffer; record how far each
         // lags the earliest so transcript timestamps share one clock.
         let micStart = mic.firstBufferAt ?? startedAt
         let systemStart = system.firstBufferAt ?? startedAt
         let earliest = min(micStart, systemStart)
 
-        let meta: [String: Any] = [
-            "started": iso.string(from: startedAt),
-            "ended": iso.string(from: ended),
-            "duration_seconds": Int(ended.timeIntervalSince(startedAt)),
-            "files": ["mic": "mic.caf", "system": "system.caf"],
-            "start_offset_ms": [
+        try? SessionMetaFile.write(
+            to: dir,
+            started: startedAt,
+            ended: Date(),
+            offsetsMs: [
                 "mic": Int(micStart.timeIntervalSince(earliest) * 1000),
                 "system": Int(systemStart.timeIntervalSince(earliest) * 1000),
-            ],
-        ]
-        if let data = try? JSONSerialization.data(
-            withJSONObject: meta,
-            options: [.prettyPrinted, .sortedKeys]
-        ) {
-            try? data.write(to: dir.appendingPathComponent("meta.json"))
+            ]
+        )
+    }
+
+    /// Give sessions that lost their meta.json to a crash or forced quit a
+    /// rebuilt one, so they transcribe and show in the window. Run at launch.
+    @discardableResult
+    static func recoverUnfinished(in root: URL) -> [SessionRecovery.Recovered] {
+        let recovered = SessionRecovery.recover(in: root) { track in
+            ((try? AVAudioFile(forReading: track))?.length ?? 0) > 0
+        }
+        for session in recovered {
+            let minutes = Int((session.ended.timeIntervalSince(session.started) / 60).rounded())
+            SessionLog.append(
+                session.dir,
+                "recovered: mysli quit while recording, so meta.json was rebuilt (\(minutes) min of audio)"
+            )
+            FileHandle.standardError.write(Data(
+                "recovered unfinished recording \(session.dir.lastPathComponent)\n".utf8
+            ))
+        }
+        return recovered
+    }
+}
+
+/// transcribe.log in a session folder: what happened to the recording after
+/// it was made.
+enum SessionLog {
+    static func append(_ dir: URL, _ message: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+        let url = dir.appendingPathComponent("transcribe.log")
+        if let handle = FileHandle(forWritingAtPath: url.path) {
+            handle.seekToEndOfFile()
+            handle.write(Data(line.utf8))
+            try? handle.close()
+        } else {
+            try? Data(line.utf8).write(to: url)
         }
     }
 }

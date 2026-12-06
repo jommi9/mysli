@@ -27,10 +27,16 @@ public struct TranscriptDocument: Codable, Sendable, Equatable {
         public var timezone: String
         /// The calendar event the recording matched, if any.
         public var calendar: MeetingInfo?
+        /// Tags you put on the meeting in the window; absent when none.
+        public var tags: [String]?
+        /// The other people on the call as you named them in the window;
+        /// absent when you didn't.
+        public var participants: [String]?
 
         public init(
             id: String, title: String, started_at: String?, ended_at: String?,
-            duration_seconds: Int?, timezone: String, calendar: MeetingInfo? = nil
+            duration_seconds: Int?, timezone: String, calendar: MeetingInfo? = nil,
+            tags: [String]? = nil, participants: [String]? = nil
         ) {
             self.id = id
             self.title = title
@@ -39,6 +45,8 @@ public struct TranscriptDocument: Codable, Sendable, Equatable {
             self.duration_seconds = duration_seconds
             self.timezone = timezone
             self.calendar = calendar
+            self.tags = tags
+            self.participants = participants
         }
     }
 
@@ -101,6 +109,15 @@ extension TranscriptDocument {
         }
     }
 
+    /// Who "them" is: the one person you said was on the call, else the one
+    /// other guest of a 1:1 invite, else "Them" (a group shares one track).
+    public static func themLabel(calendar: MeetingInfo?, participants: [String]) -> String {
+        if !participants.isEmpty {
+            return participants.count == 1 ? participants[0] : speakerLabel("them")
+        }
+        return calendar?.otherPersonName ?? speakerLabel("them")
+    }
+
     private static func source(_ id: String) -> String {
         switch id {
         case "me": return "microphone"
@@ -145,8 +162,9 @@ extension TranscriptDocument {
         let speakers = ids.map { id in
             let segs = segments.filter { $0.speaker == id }
             let seconds = talk[id] ?? 0
-            // In a 1:1 with a calendar invite, "them" is one known person.
-            let label = id == "them" ? session.calendar?.otherPersonName ?? speakerLabel(id) : speakerLabel(id)
+            let label = id == "them"
+                ? themLabel(calendar: session.calendar, participants: session.participants ?? [])
+                : speakerLabel(id)
             return Speaker(
                 id: id,
                 label: label,
@@ -220,10 +238,12 @@ extension TranscriptDocument {
     }
 
     /// File name (without extension) for exports: the session id, plus the
-    /// meeting title when the calendar gave one, so folders sort by time and
-    /// still read well.
+    /// meeting's name (yours or the calendar event's), so folders sort by
+    /// time and still read well. A title that only repeats the start time
+    /// adds nothing to the id and is left out.
     public var exportBaseName: String {
-        guard let title = session.calendar?.title else { return session.id }
+        let title = session.title
+        guard title != session.timeTitle, title != session.id else { return session.id }
         let safe = MeetingMatcher.fileSafe(title)
         return safe.isEmpty ? session.id : "\(session.id) \(safe)"
     }
@@ -270,6 +290,14 @@ extension TranscriptDocument {
         if let ended = session.ended_at { fm.append("ended: \(ended)") }
         if let seconds = session.duration_seconds { fm.append("duration_seconds: \(seconds)") }
         fm.append("timezone: \(yaml(session.timezone))")
+        if let tags = session.tags, !tags.isEmpty {
+            fm.append("tags:")
+            for tag in tags { fm.append("  - \(yaml(tag))") }
+        }
+        if let participants = session.participants, !participants.isEmpty {
+            fm.append("participants:")
+            for name in participants { fm.append("  - \(yaml(name))") }
+        }
         if let calendar = session.calendar {
             fm.append("calendar_event: \(yaml(calendar.title))")
             if let organizer = calendar.organizer { fm.append("organizer: \(yaml(organizer))") }

@@ -5,17 +5,25 @@ import Foundation
 /// mono. Buffers stream straight to disk — nothing is held in memory, so
 /// session length is unbounded.
 ///
-/// With voice processing on (the default), Apple's echo canceller subtracts
+/// When the input device changes mid-call (AirPods connecting, switching to
+/// the phone, or a call app putting a headset into call mode), macOS stops
+/// the engine and posts a configuration change. Capture is then rebuilt on
+/// whatever the input is now and carries on into the same file (see
+/// `TrackWriter`); before, the track simply ended there. The session's
+/// watchdog calls `restart` too if buffers stop arriving for any other
+/// reason.
+///
+/// With voice processing on (opt-in), Apple's echo canceller subtracts
 /// speaker playback from the mic so the system track doesn't bleed into the
 /// mic track. VoiceProcessingIO is a duplex unit, not an input effect: it
 /// needs a rendered output path and one explicit mono client format on both
 /// sides, or it silently delivers zeroed buffers (rca-001). A first-second
 /// liveness check catches routes where even the correct graph stays silent
-/// and restarts capture raw.
+/// and restarts capture raw. Restarts after a device change always capture
+/// raw: a route change is exactly when the voice unit is least reliable.
 final class MicRecorder: @unchecked Sendable {
     enum RecorderError: Error, CustomStringConvertible {
         case engineStartFailed(Error)
-        case fileCreationFailed(Error)
         /// The format's description: errors are Sendable, AVAudioFormat
         /// isn't on every SDK.
         case formatUnsupported(String)
@@ -23,19 +31,27 @@ final class MicRecorder: @unchecked Sendable {
         var description: String {
             switch self {
             case .engineStartFailed(let e): return "mic engine start failed: \(e)"
-            case .fileCreationFailed(let e): return "mic file creation failed: \(e)"
             case .formatUnsupported(let f): return "can't downmix mic format \(f)"
             }
         }
     }
 
     private var engine = AVAudioEngine()
-    private var file: AVAudioFile?
+    private var writer: TrackWriter?
     private var url: URL?
+    private var configObserver: NSObjectProtocol?
+    private var restartPending = false
     private(set) var isRecording = false
+    /// How many times capture was rebuilt this session.
+    private(set) var restarts = 0
+    /// Told why each time capture is rebuilt (main thread), for the
+    /// session's log.
+    var onRestart: ((String) -> Void)?
     /// Wall-clock time of the first captured buffer — the track's true start,
     /// used to offset-align the two tracks' transcript timestamps.
-    private(set) var firstBufferAt: Date?
+    var firstBufferAt: Date? { writer?.firstBufferAt }
+    /// When audio last arrived; the watchdog's signal.
+    var lastBufferAt: Date? { writer?.lastBufferAt }
     /// Receives every mono buffer after it is written, on the capture
     /// thread. Set before `start`. Used by the live transcript.
     var onBuffer: ((AVAudioPCMBuffer) -> Void)?
@@ -59,16 +75,30 @@ final class MicRecorder: @unchecked Sendable {
     func stop() {
         guard isRecording else { return }
         isRecording = false
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        file = nil
+        detachEngine()
+        writer = nil
+    }
+
+    /// Rebuild capture on the current default input, writing on into the
+    /// same file. Main thread.
+    func restart(reason: String) {
+        guard isRecording else { return }
+        restarts += 1
+        FileHandle.standardError.write(Data("mic: restarting capture (\(reason))\n".utf8))
+        onRestart?(reason)
+        detachEngine()
+        writer?.resumeAfterGap()
+        do {
+            try attach(voiceProcessing: false)
+        } catch {
+            FileHandle.standardError.write(Data("mic: restart failed: \(error)\n".utf8))
+        }
     }
 
     // MARK: -
 
-    /// Build the engine graph, create the AAC file, and start capture. Called
-    /// once at start, and a second time (voiceProcessing: false) if the
-    /// liveness check trips.
+    /// Build the engine graph and start capture. The file is created on the
+    /// first call and kept across restarts.
     private func attach(voiceProcessing: Bool) throws {
         engine = AVAudioEngine()
         let input = engine.inputNode
@@ -96,7 +126,7 @@ final class MicRecorder: @unchecked Sendable {
         // accept the inherited multichannel route format (a 9-channel device
         // yielded digital silence). Raw capture downmixes to the same shape;
         // speech models want one channel anyway.
-        guard let monoFormat = AVAudioFormat(
+        guard inputFormat.sampleRate > 0, let monoFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: inputFormat.sampleRate,
             channels: 1,
@@ -105,20 +135,8 @@ final class MicRecorder: @unchecked Sendable {
             throw RecorderError.formatUnsupported("\(inputFormat)")
         }
 
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: monoFormat.sampleRate,
-            AVNumberOfChannelsKey: 1,
-        ]
-        do {
-            file = try AVAudioFile(
-                forWriting: url!,
-                settings: settings,
-                commonFormat: monoFormat.commonFormat,
-                interleaved: monoFormat.isInterleaved
-            )
-        } catch {
-            throw RecorderError.fileCreationFailed(error)
+        if writer == nil, let url {
+            writer = try TrackWriter(url: url, format: monoFormat)
         }
 
         if voice {
@@ -132,7 +150,10 @@ final class MicRecorder: @unchecked Sendable {
             livenessSettled = false
             installVoiceTap(on: input, format: monoFormat)
         } else {
-            try installRawTap(on: input, inputFormat: inputFormat, monoFormat: monoFormat)
+            input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+                guard let self, let written = self.writer?.write(buffer) else { return }
+                self.onBuffer?(written)
+            }
         }
 
         engine.prepare()
@@ -140,13 +161,39 @@ final class MicRecorder: @unchecked Sendable {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            file = nil
             throw RecorderError.engineStartFailed(error)
         }
+        watchConfiguration()
 
         let report = "mic: voiceProcessing=\(input.isVoiceProcessingEnabled) "
-            + "input=\(input.outputFormat(forBus: 0)) tap=\(monoFormat)\n"
+            + "input=\(inputFormat) file=\(writer?.format.description ?? "-")\n"
         FileHandle.standardError.write(Data(report.utf8))
+    }
+
+    private func detachEngine() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+        configObserver = nil
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+    }
+
+    /// macOS stops the engine when the input device or its format changes.
+    /// Several changes often arrive together (a headset switching profiles),
+    /// so the restart waits for them to settle.
+    private func watchConfiguration() {
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.restartPending else { return }
+            self.restartPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.restartPending = false
+                self.restart(reason: "audio input changed")
+            }
+        }
     }
 
     /// Voice-processing path: the unit converts to the mono client format
@@ -157,9 +204,7 @@ final class MicRecorder: @unchecked Sendable {
     private func installVoiceTap(on input: AVAudioInputNode, format: AVAudioFormat) {
         let checkFrames = Int(format.sampleRate)
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self, let file = self.file else { return }
-            if self.firstBufferAt == nil { self.firstBufferAt = Date() }
-
+            guard let self else { return }
             if !self.livenessSettled {
                 let frames = Int(buffer.frameLength)
                 if let data = buffer.floatChannelData?[0] {
@@ -171,71 +216,13 @@ final class MicRecorder: @unchecked Sendable {
                 if self.livenessFrames >= checkFrames {
                     self.livenessSettled = true
                     if self.livenessPeak == 0 {
-                        DispatchQueue.main.async { self.fallBackToRaw() }
+                        DispatchQueue.main.async { self.restart(reason: "voice processing delivered silence") }
                         return
                     }
                 }
             }
-
-            do {
-                try file.write(from: buffer)
-            } catch {
-                FileHandle.standardError.write(Data("mic track write failed: \(error)\n".utf8))
-            }
-            self.onBuffer?(buffer)
-        }
-    }
-
-    /// Raw path: tap at the device's native format and downmix to mono. Same
-    /// sample rate on both sides, so the one-shot convert applies.
-    private func installRawTap(
-        on input: AVAudioInputNode,
-        inputFormat: AVAudioFormat,
-        monoFormat: AVAudioFormat
-    ) throws {
-        guard let converter = AVAudioConverter(from: inputFormat, to: monoFormat) else {
-            throw RecorderError.formatUnsupported("\(inputFormat)")
-        }
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            guard let self, let file = self.file else { return }
-            if self.firstBufferAt == nil { self.firstBufferAt = Date() }
-            guard let mono = AVAudioPCMBuffer(
-                pcmFormat: monoFormat,
-                frameCapacity: buffer.frameCapacity
-            ) else { return }
-            do {
-                try converter.convert(to: mono, from: buffer)
-                try file.write(from: mono)
-            } catch {
-                FileHandle.standardError.write(Data("mic track write failed: \(error)\n".utf8))
-                return
-            }
-            self.onBuffer?(mono)
-        }
-    }
-
-    /// The voice-processing route delivered a full second of digital silence:
-    /// tear the engine down and restart raw, discarding the silent prefix so
-    /// the track's timestamps start at real audio.
-    private func fallBackToRaw() {
-        guard isRecording else { return }
-        FileHandle.standardError.write(Data(
-            "warning: voice processing delivered silence — restarting mic raw\n".utf8
-        ))
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        file = nil
-        firstBufferAt = nil
-        if let url {
-            try? FileManager.default.removeItem(at: url)
-        }
-        do {
-            try attach(voiceProcessing: false)
-        } catch {
-            FileHandle.standardError.write(Data(
-                "mic raw fallback failed: \(error) — session continues without mic track\n".utf8
-            ))
-            file = nil
+            guard let written = self.writer?.write(buffer) else { return }
+            self.onBuffer?(written)
         }
     }
 }

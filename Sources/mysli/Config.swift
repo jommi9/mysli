@@ -14,6 +14,7 @@ import Foundation
 ///       },
 ///       "live": { "enabled": true, "show_window": true },
 ///       "calendar": { "enabled": true },
+///       "meetings": { "auto_title": true, "ask_who": true },
 ///       "system_audio": { "exclude_apps": ["com.spotify.client"], "only_apps": [] },
 ///       "exports": {
 ///         "folders": ["~/Library/CloudStorage/GoogleDrive-you@gmail.com/My Drive/Meetings"],
@@ -150,6 +151,25 @@ enum Config {
     /// Default on; macOS asks for Calendar access on the first recording.
     static func calendarEnabled() -> Bool {
         (load()?["calendar"] as? [String: Any])?["enabled"] as? Bool ?? true
+    }
+
+    // MARK: - Meetings
+
+    /// Name meetings that have no calendar event from their transcript,
+    /// with Apple's on-device model. Default on; without Apple Intelligence
+    /// they're named after the people you said were on the call.
+    static func autoTitleEnabled() -> Bool {
+        meetings()?["auto_title"] as? Bool ?? true
+    }
+
+    /// Ask who's on the call when a recording starts and the calendar
+    /// doesn't say. Default on.
+    static func askWhoIsOnTheCall() -> Bool {
+        meetings()?["ask_who"] as? Bool ?? true
+    }
+
+    private static func meetings() -> [String: Any]? {
+        load()?["meetings"] as? [String: Any]
     }
 
     // MARK: - Exports
