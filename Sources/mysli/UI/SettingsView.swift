@@ -11,9 +11,22 @@ final class SettingsModel {
     var liveEnabled = true
     var liveShowWindow = true
     var calendarEnabled = true
+    var askWho = true
+    var autoTitle = true
     var exportFolders: [URL] = []
     var notionDatabaseID = ""
     var hasNotionToken = false
+    var notionStatus: NotionStatus = .unknown
+    /// The secret being pasted; never shown back once saved.
+    var notionKeyDraft = ""
+
+    enum NotionStatus: Equatable {
+        case unknown
+        case checking
+        /// The key works and can read the database (its title).
+        case connected(String)
+        case problem(String)
+    }
 
     static func fromConfig() -> SettingsModel {
         let m = SettingsModel()
@@ -22,10 +35,55 @@ final class SettingsModel {
         m.liveEnabled = Config.liveEnabled()
         m.liveShowWindow = Config.liveShowWindow()
         m.calendarEnabled = Config.calendarEnabled()
+        m.askWho = Config.askWhoIsOnTheCall()
+        m.autoTitle = Config.autoTitleEnabled()
         m.exportFolders = Config.exportFolders()
         m.notionDatabaseID = Config.notionDatabaseID() ?? ""
         m.hasNotionToken = Secrets.notionToken() != nil
         return m
+    }
+
+    /// Ask Notion whether the saved key can read the database.
+    func checkNotion() async {
+        let id = notionDatabaseID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { notionStatus = .unknown; return }
+        guard let token = Secrets.notionToken() else {
+            hasNotionToken = false
+            notionStatus = .problem("No key saved yet. Paste the secret below.")
+            return
+        }
+        hasNotionToken = true
+        if let problem = Secrets.notionKeyProblem(token) {
+            notionStatus = .problem("The saved key isn't a Notion secret. \(problem)")
+            return
+        }
+        notionStatus = .checking
+        do {
+            let title = try await NotionClient(token: token).databaseTitle(id)
+            notionStatus = .connected(title.isEmpty ? "the database" : title)
+        } catch {
+            notionStatus = .problem("\(error)")
+        }
+    }
+
+    /// Save the pasted secret, then check it. Returns whether Notion
+    /// accepted it.
+    func saveNotionKey() async -> Bool {
+        let key = notionKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let problem = Secrets.notionKeyProblem(key) {
+            notionStatus = .problem(problem)
+            return false
+        }
+        do {
+            try Secrets.saveNotionToken(key)
+        } catch {
+            notionStatus = .problem("\(error)")
+            return false
+        }
+        notionKeyDraft = ""
+        await checkNotion()
+        if case .connected = notionStatus { return true }
+        return false
     }
 
     func save() throws {
@@ -46,6 +104,11 @@ final class SettingsModel {
             calendar["enabled"] = calendarEnabled
             json["calendar"] = calendar
 
+            var meetings = json["meetings"] as? [String: Any] ?? [:]
+            meetings["ask_who"] = askWho
+            meetings["auto_title"] = autoTitle
+            json["meetings"] = meetings
+
             var exports = json["exports"] as? [String: Any] ?? [:]
             exports["folders"] = folders
             if notionID.isEmpty {
@@ -60,13 +123,45 @@ final class SettingsModel {
     }
 }
 
+private struct NotionStatusText: View {
+    let status: SettingsModel.NotionStatus
+
+    var body: some View {
+        switch status {
+        case .unknown:
+            Text("Not checked").foregroundStyle(.secondary)
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Checking…").foregroundStyle(.secondary)
+            }
+        case .connected(let title):
+            Label("Connected to \(title)", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        case .problem(let why):
+            Label(why, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 struct SettingsView: View {
     @Bindable var model: SettingsModel
     let recordingsRoot: URL
+    /// Notion accepted a new key: resend the meetings that failed.
+    var onNotionReady: () -> Void = {}
     let dismiss: () -> Void
 
     @State private var choosingFolder = false
     @State private var error: String?
+
+    private func saveKey() {
+        Task {
+            if await model.saveNotionKey() { onNotionReady() }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -78,6 +173,9 @@ struct SettingsView: View {
                     }
                     Toggle("Remove echo when on speakers", isOn: $model.echoFilter)
                     Toggle("Name meetings and people from Calendar", isOn: $model.calendarEnabled)
+                    Toggle("Ask who's on the call when Calendar doesn't say", isOn: $model.askWho)
+                    Toggle("Name other meetings from what was said", isOn: $model.autoTitle)
+                        .help("Made on this Mac: by Apple Intelligence when it's on, otherwise from the names and terms that kept coming up")
                 }
 
                 Section("Live transcript") {
@@ -117,17 +215,32 @@ struct SettingsView: View {
 
                 Section {
                     TextField("Database ID", text: $model.notionDatabaseID, prompt: Text("Leave empty to skip Notion"))
-                    LabeledContent("Token") {
-                        Text(model.hasNotionToken ? "In Keychain" : "Missing")
-                            .foregroundStyle(model.hasNotionToken ? Color.secondary : Color.orange)
+                    if !model.notionDatabaseID.isEmpty {
+                        LabeledContent("Status") {
+                            NotionStatusText(status: model.notionStatus)
+                        }
+                        HStack {
+                            SecureField("Secret", text: $model.notionKeyDraft,
+                                        prompt: Text(model.hasNotionToken ? "Paste a new secret (ntn_…)" : "Paste the secret (ntn_…)"))
+                                .onSubmit(saveKey)
+                            Button("Save key", action: saveKey)
+                                .disabled(model.notionKeyDraft.isEmpty || model.notionStatus == .checking)
+                        }
+                        Button("Check again") { Task { await model.checkNotion() } }
+                            .disabled(model.notionStatus == .checking)
                     }
                 } header: {
                     Text("Notion")
                 } footer: {
-                    if !model.hasNotionToken {
-                        Text("Add the integration token with: security add-generic-password -s mysli.notion -a notion -w")
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                    if !model.notionDatabaseID.isEmpty {
+                        Text("""
+                        1. Open notion.so/profile/integrations, pick your integration and click the copy icon next to the API token (the secret starts with ntn_).
+                        2. Paste it above and click Save key.
+                        3. In Notion, open the database, click ••• → Connections and add the integration.
+                        Meetings that failed to export are sent again once Notion accepts the key.
+                        """)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                     }
                 }
             }
@@ -152,7 +265,8 @@ struct SettingsView: View {
             }
             .padding(16)
         }
-        .frame(width: 520, height: 720)
+        .frame(width: 520, height: 850)
+        .task { await model.checkNotion() }
         .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result, !model.exportFolders.contains(url) {
                 model.exportFolders.append(url)

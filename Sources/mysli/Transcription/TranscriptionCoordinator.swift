@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 import MysliCore
 
@@ -13,12 +14,15 @@ actor TranscriptionCoordinator {
     enum Status: Sendable {
         case idle
         case transcribing(session: String, queued: Int)
+        /// Already transcribed; only sending it to its destinations.
+        case exporting(session: String)
         case failed(session: String)
     }
 
     private var queue: [URL] = []
     private var draining = false
     private var engine: TranscriptionEngine?
+    private var engineVersion: AsrModelVersion?
     private var lastFailure: String?
     private var statusHandler: (@Sendable (Status) -> Void)?
 
@@ -35,6 +39,78 @@ actor TranscriptionCoordinator {
         }
         queue.append(sessionDir)
         drainIfIdle()
+    }
+
+    /// Send an already transcribed session to its destinations that haven't
+    /// got it yet: one just switched on in the window, or a failed one being
+    /// retried. A session still waiting for its transcript exports when that
+    /// is done, so there's nothing to queue for it.
+    func export(_ sessionDir: URL) {
+        guard FileManager.default.fileExists(
+            atPath: sessionDir.appendingPathComponent("transcript.json").path
+        ) else { return }
+        if !queue.contains(sessionDir) { queue.append(sessionDir) }
+        drainIfIdle()
+    }
+
+    /// Transcribe a meeting again, in English or in another language. The
+    /// current transcript is kept as transcript.previous.json until the new
+    /// one exists, so copies in export folders can be swapped for it.
+    func redo(_ dir: URL, language: TranscriptLanguage) {
+        let fm = FileManager.default
+        do {
+            try language.write(to: dir)
+            let current = dir.appendingPathComponent("transcript.json")
+            let previous = dir.appendingPathComponent("transcript.previous.json")
+            if fm.fileExists(atPath: current.path) {
+                try? fm.removeItem(at: previous)
+                try fm.moveItem(at: current, to: previous)
+            }
+            try? fm.removeItem(at: dir.appendingPathComponent("transcript.md"))
+        } catch {
+            log(dir, "couldn't start the redo: \(error)")
+            return
+        }
+        log(dir, "redoing the transcript (\(language == .english ? "English" : "other language"))")
+        if !queue.contains(dir) { queue.append(dir) }
+        drainIfIdle()
+    }
+
+    /// A redo that failed (model download, unreadable audio): put the old
+    /// transcript back rather than leave the meeting without one.
+    private func restorePrevious(_ dir: URL) {
+        let fm = FileManager.default
+        let current = dir.appendingPathComponent("transcript.json")
+        let previous = dir.appendingPathComponent("transcript.previous.json")
+        guard !fm.fileExists(atPath: current.path), fm.fileExists(atPath: previous.path),
+              (try? fm.moveItem(at: previous, to: current)) != nil
+        else { return }
+        if let doc = try? TranscriptDocument.decode(from: Data(contentsOf: current)) {
+            try? Data(doc.markdown().utf8).write(to: dir.appendingPathComponent("transcript.md"), options: .atomic)
+        }
+        log(dir, "kept the previous transcript")
+    }
+
+    /// Put the meeting's current title and tags (labels.json) into its
+    /// transcript files and the export folders that already have a copy. A
+    /// meeting not transcribed yet picks them up when it is.
+    func relabel(_ dir: URL) {
+        let url = dir.appendingPathComponent("transcript.json")
+        guard let data = try? Data(contentsOf: url),
+              let previous = try? TranscriptDocument.decode(from: data)
+        else { return }
+        let document = previous.labeled(MeetingLabels.read(from: dir))
+        guard document != previous else { return }
+        do {
+            try document.jsonData().write(to: url, options: .atomic)
+            try Data(document.markdown().utf8).write(to: dir.appendingPathComponent("transcript.md"), options: .atomic)
+        } catch {
+            log(dir, "couldn't apply the new title or tags: \(error)")
+            return
+        }
+        Exporter.updateFolderCopies(dir: dir, previous: previous, document: document) { [self] in
+            self.log(dir, $0)
+        }
     }
 
     /// Scan the recordings root for sessions that finished (meta.json exists)
@@ -80,10 +156,12 @@ actor TranscriptionCoordinator {
     private func drain() async {
         while !queue.isEmpty {
             let dir = queue.removeFirst()
-            publish(.transcribing(session: dir.lastPathComponent, queued: queue.count))
+            let transcriptURL = dir.appendingPathComponent("transcript.json")
+            let needsTranscript = !FileManager.default.fileExists(atPath: transcriptURL.path)
+            publish(needsTranscript
+                ? .transcribing(session: dir.lastPathComponent, queued: queue.count)
+                : .exporting(session: dir.lastPathComponent))
             do {
-                let transcriptURL = dir.appendingPathComponent("transcript.json")
-                let needsTranscript = !FileManager.default.fileExists(atPath: transcriptURL.path)
                 if needsTranscript {
                     try await transcribe(dir)
                 }
@@ -100,6 +178,7 @@ actor TranscriptionCoordinator {
                 }
             } catch {
                 log(dir, "transcription failed: \(error)")
+                restorePrevious(dir)
                 lastFailure = dir.lastPathComponent
                 notifyUser(
                     title: "mysli — transcription failed",
@@ -109,6 +188,7 @@ actor TranscriptionCoordinator {
         }
         await engine?.release()
         engine = nil
+        engineVersion = nil
         publish(lastFailure.map { .failed(session: $0) } ?? .idle)
         draining = false
         // An enqueue that landed between the loop exiting and the release
@@ -118,7 +198,9 @@ actor TranscriptionCoordinator {
 
     private func transcribe(_ dir: URL) async throws {
         let meta = try SessionMeta.read(from: dir)
-        let engine = try await preparedEngine()
+        let engine = try await preparedEngine(
+            TranscriptLanguage.read(from: dir)?.model ?? Config.parakeetVersion()
+        )
 
         // Words per speaker, shifted onto the session clock.
         var words: [String: [TimedWord]] = [:]
@@ -156,11 +238,13 @@ actor TranscriptionCoordinator {
         // sessions where that didn't finish (or predates the feature).
         var calendar = SessionCalendar.read(from: dir)
         if calendar == nil, let started = meta.started {
-            calendar = await CalendarLookup.meeting(around: started)
+            calendar = await CalendarLookup.meeting(around: started, askForAccess: false)
             if let calendar { SessionCalendar.write(calendar, to: dir) }
+            else { log(dir, "calendar: \(CalendarLookup.missReason(around: started))") }
         }
 
-        let document = TranscriptDocument.build(
+        // Title, tags and people you gave the meeting while it was recording.
+        let built = TranscriptDocument.build(
             session: meta.session(id: dir.lastPathComponent, calendar: calendar),
             engine: .init(
                 name: engine.name,
@@ -171,29 +255,80 @@ actor TranscriptionCoordinator {
             ),
             createdAt: SessionMeta.localISO(Date()),
             words: words
-        )
+        ).labeled(MeetingLabels.read(from: dir))
+        let document = await autoTitled(built, dir: dir)
         // Both writes are atomic (temp file + rename), so a partial
         // transcript never exists on disk; resumePending treats
         // transcript.json as "done".
         try document.jsonData().write(to: dir.appendingPathComponent("transcript.json"), options: .atomic)
         try Data(document.markdown().utf8).write(to: dir.appendingPathComponent("transcript.md"), options: .atomic)
         log(dir, "done — \(document.segments.count) segments")
+
+        // A redo: swap the copies in export folders for the new transcript.
+        let previousURL = dir.appendingPathComponent("transcript.previous.json")
+        if let data = try? Data(contentsOf: previousURL),
+           let previous = try? TranscriptDocument.decode(from: data) {
+            Exporter.updateFolderCopies(dir: dir, previous: previous, document: document) { [self] in
+                self.log(dir, $0)
+            }
+        }
+        try? FileManager.default.removeItem(at: previousURL)
     }
 
-    private func preparedEngine() async throws -> TranscriptionEngine {
-        if let engine { return engine }
+    /// Name a meeting that has neither your title nor a calendar event from
+    /// what was said. Runs again on a redo, since a transcript made in the
+    /// wrong language makes a nonsense title too.
+    private func autoTitled(_ document: TranscriptDocument, dir: URL) async -> TranscriptDocument {
+        guard Config.autoTitleEnabled(),
+              MeetingLabels.read(from: dir).title == nil,
+              document.session.calendar == nil
+        else { return document }
+        var outcome = await MeetingTitler.title(for: document)
+        if case .skipped(let why) = outcome {
+            // No model: name it after what the call kept coming back to.
+            let terms = Config.vocabularyFile()
+                .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+                .map(AutoTitle.vocabularyTerms) ?? []
+            if let topics = AutoTitle.fromTopics(in: document, knownTerms: terms) {
+                log(dir, "auto title: no on-device model (\(why)), so named after the topics")
+                outcome = .titled(topics)
+            }
+        }
+        switch outcome {
+        case .titled(let title):
+            // Read again: you may have named people while the model ran.
+            var labels = MeetingLabels.read(from: dir)
+            labels.setAutoTitle(title)
+            do {
+                try labels.write(to: dir)
+            } catch {
+                log(dir, "auto title: couldn't save \"\(title)\": \(error)")
+                return document
+            }
+            log(dir, "auto title: \(title)")
+            return document.labeled(labels)
+        case .skipped(let why):
+            log(dir, "auto title: skipped, \(why)")
+            return document
+        }
+    }
+
+    /// The engine for `version`, loading it (and downloading the model on
+    /// first use) if the one in memory is for the other version.
+    private func preparedEngine(_ version: AsrModelVersion) async throws -> TranscriptionEngine {
+        if let engine, engineVersion == version { return engine }
+        await engine?.release()
+        engine = nil
         let configured = Config.transcriptionEngine()
         if configured != "parakeet" {
             FileHandle.standardError.write(Data(
                 "warning: unknown transcription engine \"\(configured)\" — using parakeet\n".utf8
             ))
         }
-        let engine = ParakeetEngine(
-            version: Config.parakeetVersion(),
-            vocabularyURL: Config.vocabularyFile()
-        )
+        let engine = ParakeetEngine(version: version, vocabularyURL: Config.vocabularyFile())
         try await engine.prepare()
         self.engine = engine
+        engineVersion = version
         return engine
     }
 
@@ -213,15 +348,7 @@ actor TranscriptionCoordinator {
     }
 
     nonisolated private func log(_ dir: URL, _ message: String) {
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
-        let url = dir.appendingPathComponent("transcribe.log")
-        if let handle = FileHandle(forWritingAtPath: url.path) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
-            try? handle.close()
-        } else {
-            try? Data(line.utf8).write(to: url)
-        }
+        SessionLog.append(dir, message)
     }
 
     private func publish(_ status: Status) {

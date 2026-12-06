@@ -14,6 +14,13 @@ import Foundation
 /// during a meeting (a browser spins up its audio helper when the call
 /// connects), so the tap's process list follows Core Audio's process list
 /// for the whole session.
+///
+/// When the default output device changes (AirPods connecting or leaving)
+/// or the tap's format changes, the tap and its aggregate device are rebuilt
+/// and capture carries on into the same file (see `TrackWriter`). Before,
+/// the aggregate device could stop delivering audio for the rest of the
+/// call with nothing noticing. The session's watchdog calls `restart` too
+/// if buffers stop arriving for any other reason.
 final class SystemAudioRecorder: @unchecked Sendable {
     enum RecorderError: Error, CustomStringConvertible {
         case tapCreationFailed(OSStatus)
@@ -21,7 +28,6 @@ final class SystemAudioRecorder: @unchecked Sendable {
         case aggregateCreationFailed(OSStatus)
         case ioProcCreationFailed(OSStatus)
         case deviceStartFailed(OSStatus)
-        case fileCreationFailed(Error)
 
         var description: String {
             switch self {
@@ -31,7 +37,6 @@ final class SystemAudioRecorder: @unchecked Sendable {
             case .aggregateCreationFailed(let s): return "aggregate device creation failed (OSStatus \(s))"
             case .ioProcCreationFailed(let s): return "IO proc creation failed (OSStatus \(s))"
             case .deviceStartFailed(let s): return "device start failed (OSStatus \(s))"
-            case .fileCreationFailed(let e): return "output file creation failed: \(e)"
             }
         }
     }
@@ -41,15 +46,27 @@ final class SystemAudioRecorder: @unchecked Sendable {
     private var tapDescription: CATapDescription?
     private var tappedProcesses: [AudioObjectID] = []
     private var processListListener: AudioObjectPropertyListenerBlock?
+    private var deviceListener: AudioObjectPropertyListenerBlock?
+    private var formatListener: AudioObjectPropertyListenerBlock?
+    private var restartPending = false
     private var tapUpdateFailed = false
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    private var file: AVAudioFile?
+    private var writer: TrackWriter?
+    private var url: URL?
     private let queue = DispatchQueue(label: "com.jommi9.mysli.system-tap")
     private(set) var isRecording = false
+    /// How many times capture was rebuilt this session.
+    private(set) var restarts = 0
+    /// Told why each time capture is rebuilt (main thread), for the
+    /// session's log.
+    var onRestart: ((String) -> Void)?
     /// Wall-clock time of the first captured buffer — the track's true start,
     /// used to offset-align the two tracks' transcript timestamps.
-    private(set) var firstBufferAt: Date?
+    var firstBufferAt: Date? { writer?.firstBufferAt }
+    /// When audio last arrived; the watchdog's signal. The tap delivers
+    /// buffers (of silence) even when nothing is playing.
+    var lastBufferAt: Date? { writer?.lastBufferAt }
     /// Receives every buffer after it is written, on the tap queue. The
     /// buffer wraps Core Audio's memory and is only valid during the call.
     /// Set before `start`. Used by the live transcript.
@@ -64,7 +81,41 @@ final class SystemAudioRecorder: @unchecked Sendable {
     /// loses nothing already written).
     func start(writingTo url: URL) throws {
         guard !isRecording else { return }
+        self.url = url
+        try attach()
+        isRecording = true
+    }
 
+    /// Stop capturing and finalize the file. Idempotent.
+    func stop() {
+        guard isRecording else { return }
+        isRecording = false
+        detach()
+        writer = nil
+    }
+
+    /// Rebuild the tap and aggregate device, writing on into the same file.
+    /// Main thread.
+    func restart(reason: String) {
+        guard isRecording else { return }
+        restarts += 1
+        FileHandle.standardError.write(Data("system tap: restarting capture (\(reason))\n".utf8))
+        onRestart?(reason)
+        detach()
+        writer?.resumeAfterGap()
+        do {
+            try attach()
+        } catch {
+            FileHandle.standardError.write(Data("system tap: restart failed: \(error)\n".utf8))
+        }
+    }
+
+    // MARK: -
+
+    /// Create the tap and its aggregate device and start capture. The file
+    /// is created on the first call, in the tap's format, and kept across
+    /// restarts.
+    private func attach() throws {
         let processes = scope.matchingProcesses()
         let description = scope.isInclusive
             ? CATapDescription(stereoMixdownOfProcesses: processes)
@@ -86,28 +137,24 @@ final class SystemAudioRecorder: @unchecked Sendable {
         do {
             let format = try tapStreamFormat()
             try createAggregateDevice(tapUUID: description.uuid)
-            file = try makeFile(url: url, format: format)
+            if writer == nil, let url {
+                writer = try TrackWriter(url: url, format: format)
+            }
             try installIOProc(format: format)
             watchProcessList()
+            watchDeviceAndFormat()
         } catch {
-            cleanup()
+            detach()
             throw error
         }
-
-        isRecording = true
     }
 
-    /// Stop capturing and finalize the file. Idempotent.
-    func stop() {
-        guard isRecording else { return }
-        isRecording = false
+    private func detach() {
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, procID)
         }
         cleanup()
     }
-
-    // MARK: -
 
     private func tapStreamFormat() throws -> AVAudioFormat {
         var address = AudioObjectPropertyAddress(
@@ -145,40 +192,14 @@ final class SystemAudioRecorder: @unchecked Sendable {
         aggregateID = newAggregateID
     }
 
-    private func makeFile(url: URL, format: AVAudioFormat) throws -> AVAudioFile {
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: format.sampleRate,
-            AVNumberOfChannelsKey: format.channelCount,
-        ]
-        do {
-            return try AVAudioFile(
-                forWriting: url,
-                settings: settings,
-                commonFormat: format.commonFormat,
-                interleaved: format.isInterleaved
-            )
-        } catch {
-            throw RecorderError.fileCreationFailed(error)
-        }
-    }
-
     private func installIOProc(format: AVAudioFormat) throws {
         var status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) {
             [weak self] _, inInputData, _, _, _ in
-            guard let self, let file = self.file else { return }
-            if self.firstBufferAt == nil { self.firstBufferAt = Date() }
-            guard let buffer = AVAudioPCMBuffer(
-                pcmFormat: format,
-                bufferListNoCopy: inInputData,
-                deallocator: nil
-            ) else { return }
-            do {
-                try file.write(from: buffer)
-            } catch {
-                FileHandle.standardError.write(Data("system track write failed: \(error)\n".utf8))
-            }
-            self.onBuffer?(buffer)
+            guard let self, let writer = self.writer,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: inInputData, deallocator: nil),
+                  let written = writer.write(buffer)
+            else { return }
+            self.onBuffer?(written)
         }
         guard status == noErr, let procID else { throw RecorderError.ioProcCreationFailed(status) }
 
@@ -239,6 +260,58 @@ final class SystemAudioRecorder: @unchecked Sendable {
         }
     }
 
+    /// A new default output device (AirPods connecting or leaving) or a
+    /// new tap format (the device's sample rate changed) can leave the
+    /// aggregate device silent or dead: rebuild. Several changes often land
+    /// together, so the restart waits for them to settle. Runs on `queue`.
+    private func watchDeviceAndFormat() {
+        // Only a method call in here: the Core Audio block isn't @Sendable,
+        // so Swift 6.1 won't let it hand `self` to a main-queue closure.
+        let schedule: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRestart()
+        }
+        var device = Self.defaultOutputAddress
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &device, queue, schedule
+        ) == noErr {
+            deviceListener = schedule
+        }
+        var format = Self.tapFormatAddress
+        if AudioObjectAddPropertyListenerBlock(tapID, &format, queue, schedule) == noErr {
+            formatListener = schedule
+        }
+    }
+
+    /// Restart once the device or format changes settle. The flag lives on
+    /// the main queue, so a burst of changes restarts only once.
+    private func scheduleRestart() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.restartPending else { return }
+            self.restartPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.restartPending = false
+                self.restart(reason: "audio output or tap format changed")
+            }
+        }
+    }
+
+    private static var defaultOutputAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
+    private static var tapFormatAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
     private static var processListAddress: AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -254,10 +327,22 @@ final class SystemAudioRecorder: @unchecked Sendable {
                 AudioObjectID(kAudioObjectSystemObject), &address, queue, listener
             )
             processListListener = nil
-            // Let a refresh already running on the queue finish before the
-            // tap it touches is destroyed.
-            queue.sync {}
         }
+        if let listener = deviceListener {
+            var address = Self.defaultOutputAddress
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &address, queue, listener
+            )
+            deviceListener = nil
+        }
+        if let listener = formatListener, tapID != kAudioObjectUnknown {
+            var address = Self.tapFormatAddress
+            AudioObjectRemovePropertyListenerBlock(tapID, &address, queue, listener)
+        }
+        formatListener = nil
+        // Let a listener or IO callback already running on the queue finish
+        // before the tap it touches is destroyed.
+        queue.sync {}
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceDestroyIOProcID(aggregateID, procID)
         }
@@ -273,6 +358,5 @@ final class SystemAudioRecorder: @unchecked Sendable {
         tapDescription = nil
         tappedProcesses = []
         tapUpdateFailed = false
-        file = nil
     }
 }
