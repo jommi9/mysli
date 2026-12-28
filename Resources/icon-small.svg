@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34406b"/>
+      <stop offset="1" stop-color="#12162b"/>
+    </linearGradient>
+  </defs>
+  <!-- For 16 and 32 px: larger tile and feather, no talk-time bar. -->
+  <rect x="64" y="64" width="896" height="896" rx="202" fill="url(#ink)"/>
+  <g transform="translate(176 176) scale(28)" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M12.67 19a2 2 0 0 0 1.416-.588l6.154-6.172a6 6 0 0 0-8.49-8.49L5.586 9.914A2 2 0 0 0 5 11.328V18a1 1 0 0 0 1 1z"/>
+    <path d="M16 8 2 22"/>
+  </g>
+</svg>
