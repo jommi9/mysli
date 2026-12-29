@@ -1,8 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- For 16 and 32 px: the same bowl, larger, without the flake's crease. -->
+  <!-- For 16 and 32 px: the same bowl, larger, with plain flakes. -->
   <rect x="64" y="64" width="896" height="896" rx="202" fill="#fbf4e4"/>
-  <ellipse cx="330" cy="430" rx="140" ry="110" fill="#e3b268"/>
-  <circle cx="526" cy="392" r="140" fill="#27306f"/>
-  <circle cx="722" cy="424" r="104" fill="#d92b3a"/>
-  <path d="M160 480H864A352 352 0 0 1 160 480Z" fill="#1f63c6"/>
+  <path d="M640 520L790 200" stroke="#173a75" stroke-width="76" stroke-linecap="round"/>
+  <ellipse cx="310" cy="462" rx="130" ry="110" fill="#d39a48"/>
+  <ellipse cx="610" cy="466" rx="130" ry="110" fill="#d39a48"/>
+  <ellipse cx="460" cy="410" rx="150" ry="116" fill="#e9b963"/>
+  <path d="M160 500H864A352 352 0 0 1 160 500Z" fill="#1f63c6"/>
 </svg>

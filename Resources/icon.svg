@@ -1,12 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <rect x="100" y="100" width="824" height="824" rx="186" fill="#fbf4e4"/>
-  <!-- An oat flake, a blueberry and a lingonberry. -->
-  <g transform="translate(372 446) rotate(-28)">
-    <ellipse rx="118" ry="80" fill="#e3b268"/>
-    <path d="M-58 0H58" stroke="#b0772f" stroke-width="18" stroke-linecap="round"/>
+  <!-- The spoon. -->
+  <path d="M610 530L742 250" stroke="#173a75" stroke-width="46" stroke-linecap="round"/>
+  <!-- Three oat flakes. -->
+  <g stroke="#a86f2a" stroke-width="17" stroke-linecap="round">
+    <g transform="translate(344 476) rotate(-35)">
+      <ellipse rx="108" ry="76" fill="#dfab5e" stroke="none"/>
+      <path d="M-52 0H52"/>
+    </g>
+    <g transform="translate(596 482) rotate(28)">
+      <ellipse rx="108" ry="76" fill="#dfab5e" stroke="none"/>
+      <path d="M-52 0H52"/>
+    </g>
+    <g transform="translate(468 446) rotate(-8)">
+      <ellipse rx="118" ry="84" fill="#efc988" stroke="none"/>
+      <path d="M-56 0H56"/>
+    </g>
   </g>
-  <circle cx="524" cy="424" r="116" fill="#27306f"/>
-  <circle cx="678" cy="446" r="78" fill="#d92b3a"/>
   <!-- The bowl. -->
-  <path d="M212 484H812A300 300 0 0 1 212 484Z" fill="#1f63c6"/>
+  <path d="M212 508H812A300 300 0 0 1 212 508Z" fill="#1f63c6"/>
 </svg>
