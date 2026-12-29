@@ -25,10 +25,26 @@ On top of quill it adds:
 ## Install
 
 ```sh
+scripts/make-app.sh --install     # ~/Applications/Mysli.app and the mysli command
+mysli doctor                      # permissions, models, vocabulary, exports
+```
+
+The command is linked at `~/.local/bin/mysli`, so that folder needs to be on
+your `PATH`. Quit mysli before installing. The app is signed ad hoc, so macOS
+asks for its permissions again after every install.
+
+`scripts/make-app.sh --icon-only` puts the current icon on an app that's
+already installed without rebuilding it. The icon is drawn in
+`Resources/icon.svg` (`icon-small.svg` for 16 and 32 px); after editing, run
+`swift scripts/make-icon.swift` to make `Resources/Mysli.icns` again.
+
+To start mysli at login, either add the app under System Settings → General →
+Login Items, or install the bare binary and its login agent:
+
+```sh
 swift build -c release
 sudo cp .build/release/mysli /usr/local/bin/mysli
-mysli doctor                      # permissions, models, vocabulary, exports
-mysli install --launch-at-login   # optional: run in the background on login
+mysli install --launch-at-login
 ```
 
 Requires macOS 15+ and Apple Silicon. `swift test` runs the unit tests for
