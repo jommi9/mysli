@@ -49,7 +49,9 @@ install_app() {
     ditto "$1" "$installed.new"
     rm -rf "$installed"
     mv "$installed.new" "$installed"
-    # Finder and the Dock keep the old icon until the app is registered again.
+    # macOS keeps showing the old icon unless the app's date changes and it's
+    # registered again.
+    touch "$installed"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$installed"
     echo "✓ $installed"
 }
